@@ -24,4 +24,5 @@ jobs:
           nimby install -g "${{ github.event.repository.name }}/${{ github.event.repository.name }}.nimble"
       - run: nim c tests/debug_server.nim
       - run: nim r tests/tests.nim
+      - run: nim r tests/websocket_tests.nim
 

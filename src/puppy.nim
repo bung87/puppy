@@ -1,4 +1,4 @@
-import puppy/common
+import puppy/common, puppy/websocket
 
 when defined(nimdoc):
   # Used to work around the doc generator.
@@ -14,7 +14,7 @@ else:
   # LIBCURL Linux
   import puppy/platforms/linux/platform
 
-export common
+export common, websocket
 
 proc addDefaultHeaders(req: Request) =
   if req.headers["user-agent"] == "":
