@@ -1,4 +1,4 @@
-import puppy/common, puppy/websockettypes, utils, windefs, std/[strutils, unicode]
+import puppy/common, puppy/websockettypes, utils, windefs, std/[strutils, times, unicode]
 
 const
   AccessTypeDefaultProxy = 2.DWORD
@@ -8,6 +8,9 @@ const
   OptionUpgradeToWebSocket = 114.DWORD
   OptionWebSocketCloseTimeout = 115.DWORD
   WinHttpQueryCustom = 65535.DWORD
+  WaitObject0 = 0.DWORD
+  WaitTimeout = 258.DWORD
+  Infinite = DWORD(-1)
 
   BufferBinaryMessage = 0.cint
   BufferBinaryFragment = 1.cint
@@ -52,18 +55,138 @@ proc WinHttpWebSocketQueryCloseStatus*(
   pdwBufferLength: ptr DWORD
 ): DWORD {.dynlib: "winhttp".}
 
+proc CreateEventW(
+  lpEventAttributes: pointer,
+  bManualReset: BOOL,
+  bInitialState: BOOL,
+  lpName: LPCWSTR
+): pointer {.dynlib: "kernel32".}
+
+proc SetEvent(hEvent: pointer): BOOL {.dynlib: "kernel32".}
+
+proc ResetEvent(hEvent: pointer): BOOL {.dynlib: "kernel32".}
+
+proc WaitForSingleObject(
+  hHandle: pointer,
+  dwMilliseconds: DWORD
+): DWORD {.dynlib: "kernel32".}
+
+proc WaitForMultipleObjects(
+  nCount: DWORD,
+  lpHandles: ptr pointer,
+  bWaitAll: BOOL,
+  dwMilliseconds: DWORD
+): DWORD {.dynlib: "kernel32".}
+
+proc CloseHandle(hObject: pointer): BOOL {.dynlib: "kernel32".}
+
+proc CreateThread(
+  lpThreadAttributes: pointer,
+  dwStackSize: csize_t,
+  lpStartAddress: pointer,
+  lpParameter: pointer,
+  dwCreationFlags: DWORD,
+  lpThreadId: ptr DWORD
+): pointer {.dynlib: "kernel32".}
+
 {.pop.}
 
 type
+  RecvState = object
+    hWebSocket: HINTERNET
+    cmdEvent, doneEvent, stopEvent: pointer
+    bytesRead: DWORD
+    bufferType: cint
+    errorCode: DWORD
+    chunk: array[16384, char]
+
   BackendWebSocket* = ref object
     hSession, hConnect, hRequest, hWebSocket: HINTERNET
     maxMessageSize: int
+    timeoutMs: int
     readyState*: WebSocketState
     protocol*: string
     closeCode*: int
     closeReason*: string
+    recvState: ptr RecvState
+    readerThread: pointer
+    recvPending: bool
+
+proc recvThreadProc(param: pointer): DWORD {.stdcall.} =
+  let st = cast[ptr RecvState](param)
+  var handles = [st.cmdEvent, st.stopEvent]
+  while true:
+    if WaitForMultipleObjects(2, addr handles[0], 0, Infinite) != WaitObject0:
+      break
+    if WaitForSingleObject(st.stopEvent, 0) == WaitObject0:
+      break
+    st.bytesRead = 0
+    st.bufferType = 0
+    st.errorCode = WinHttpWebSocketReceive(
+      st.hWebSocket,
+      addr st.chunk[0],
+      st.chunk.len.DWORD,
+      addr st.bytesRead,
+      addr st.bufferType
+    )
+    discard SetEvent(st.doneEvent)
+  return 0
+
+proc startReader(ws: BackendWebSocket) {.raises: [PuppyError].} =
+  if ws.recvState != nil:
+    return
+  let st = cast[ptr RecvState](alloc0(sizeof(RecvState)))
+  if st == nil:
+    raise newException(PuppyError, "Failed to allocate WebSocket receive state")
+  st.hWebSocket = ws.hWebSocket
+  st.cmdEvent = CreateEventW(nil, 0, 0, nil)
+  st.doneEvent = CreateEventW(nil, 0, 0, nil)
+  st.stopEvent = CreateEventW(nil, 1, 0, nil)
+  if st.cmdEvent == nil or st.doneEvent == nil or st.stopEvent == nil:
+    let err = GetLastError()
+    if st.cmdEvent != nil:
+      discard CloseHandle(st.cmdEvent)
+    if st.doneEvent != nil:
+      discard CloseHandle(st.doneEvent)
+    if st.stopEvent != nil:
+      discard CloseHandle(st.stopEvent)
+    dealloc(st)
+    raise newException(
+      PuppyError, "Failed to create WebSocket receive events: " & $err
+    )
+  let threadHandle = CreateThread(
+    nil, 0, cast[pointer](recvThreadProc), st, 0, nil
+  )
+  if threadHandle == nil:
+    let err = GetLastError()
+    discard CloseHandle(st.cmdEvent)
+    discard CloseHandle(st.doneEvent)
+    discard CloseHandle(st.stopEvent)
+    dealloc(st)
+    raise newException(
+      PuppyError, "Failed to create WebSocket receive thread: " & $err
+    )
+  ws.recvState = st
+  ws.readerThread = threadHandle
+
+proc stopReader(ws: BackendWebSocket) =
+  let st = ws.recvState
+  if st == nil:
+    return
+  discard SetEvent(st.stopEvent)
+  if ws.readerThread != nil:
+    discard WaitForSingleObject(ws.readerThread, Infinite)
+    discard CloseHandle(ws.readerThread)
+    ws.readerThread = nil
+  discard CloseHandle(st.cmdEvent)
+  discard CloseHandle(st.doneEvent)
+  discard CloseHandle(st.stopEvent)
+  dealloc(st)
+  ws.recvState = nil
+  ws.recvPending = false
 
 proc cleanupHandles(ws: BackendWebSocket) =
+  stopReader(ws)
   if ws.hWebSocket != nil:
     discard WinHttpCloseHandle(ws.hWebSocket)
     ws.hWebSocket = nil
@@ -105,7 +228,9 @@ proc backendConnect*(
   maxMessageSize: int
 ): BackendWebSocket {.raises: [PuppyError].} =
   result = BackendWebSocket(
-    readyState: wsConnecting, maxMessageSize: maxMessageSize
+    readyState: wsConnecting,
+    maxMessageSize: maxMessageSize,
+    timeoutMs: timeoutMs
   )
 
   let userAgent = if headers["user-agent"].len > 0: headers["user-agent"] else: "Puppy"
@@ -304,23 +429,36 @@ proc backendSend*(ws: BackendWebSocket, message: WebSocketMessage) {.raises: [Pu
 proc backendReceive*(ws: BackendWebSocket): WebSocketMessage {.raises: [PuppyError].} =
   if ws.hWebSocket == nil or ws.readyState != wsOpen:
     raise newException(PuppyError, "WebSocket is closed")
-
+  startReader(ws)
+  let
+    st = ws.recvState
+    deadline = epochTime() + ws.timeoutMs.float64 / 1000.0
   var
     acc = ""
     isText = false
     haveFirst = false
-    chunk: array[16384, char]
 
   while true:
-    var bytesRead: DWORD = 0
-    var bufferType: cint = 0
-    let rc = WinHttpWebSocketReceive(
-      ws.hWebSocket,
-      addr chunk[0],
-      chunk.len.DWORD,
-      addr bytesRead,
-      addr bufferType
-    )
+    if not ws.recvPending:
+      discard ResetEvent(st.doneEvent)
+      ws.recvPending = true
+      discard SetEvent(st.cmdEvent)
+    let remainingMs = int((deadline - epochTime()) * 1000.0)
+    if remainingMs <= 0:
+      raise newException(PuppyError, "WebSocket receive timed out")
+    let waitRc = WaitForSingleObject(st.doneEvent, remainingMs.DWORD)
+    if waitRc == WaitTimeout:
+      raise newException(PuppyError, "WebSocket receive timed out")
+    if waitRc != WaitObject0:
+      raise newException(
+        PuppyError, "WaitForSingleObject error: " & $GetLastError()
+      )
+    ws.recvPending = false
+
+    let
+      rc = st.errorCode
+      bytesRead = st.bytesRead
+      bufferType = st.bufferType
     if rc != 0:
       raise newException(
         PuppyError,
@@ -357,7 +495,7 @@ proc backendReceive*(ws: BackendWebSocket): WebSocketMessage {.raises: [PuppyErr
       backendClose(ws, 1009, "Message too big")
       raise newException(PuppyError, "WebSocket message exceeds maximum size")
 
-    acc.appendBytes(addr chunk[0], bytesRead.int)
+    acc.appendBytes(addr st.chunk[0], bytesRead.int)
     let isFinal = bufferType in [BufferUtf8Message, BufferBinaryMessage]
     if isFinal:
       if isText:
