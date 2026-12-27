@@ -79,6 +79,15 @@ try:
       discard ws.receive()
     ws.close()
 
+  block receiveTimeoutKeepsConnectionOpen:
+    let ws = connect(baseUrl & "/", timeout = 0.3)
+    doAssertRaises(PuppyError):
+      discard ws.receive()
+    ws.send("still-open")
+    let msg = ws.receive()
+    doAssert msg.kind == wsmText and msg.text == "still-open"
+    ws.close()
+
   block maxMessageSize:
     let ws = connect(baseUrl & "/", maxMessageSize = 64)
     ws.send(repeat('x', 128))
