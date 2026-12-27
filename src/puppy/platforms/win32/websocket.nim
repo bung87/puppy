@@ -190,14 +190,6 @@ proc backendConnect*(
         PuppyError, "Failed to set WebSocket upgrade option: " & $GetLastError()
       )
 
-    var closeTimeout: DWORD = 3000
-    discard WinHttpSetOption(
-      hSession,
-      OptionWebSocketCloseTimeout,
-      addr closeTimeout,
-      sizeof(DWORD).DWORD
-    )
-
     var headerBlock = ""
     for (k, v) in headers:
       if cmpIgnoreCase(k, "user-agent") != 0:
@@ -269,6 +261,17 @@ proc backendConnect*(
         PuppyError, "WinHttpWebSocketCompleteUpgrade error: " & $GetLastError()
       )
     result.hWebSocket = hWebSocket
+    var closeTimeout: DWORD = 3000
+    if WinHttpSetOption(
+      hWebSocket,
+      OptionWebSocketCloseTimeout,
+      addr closeTimeout,
+      sizeof(DWORD).DWORD
+    ) == 0:
+      raise newException(
+        PuppyError,
+        "Failed to set WebSocket close timeout: " & $GetLastError()
+      )
     result.readyState = wsOpen
   except PuppyError:
     backendClose(result, 1006, "")
